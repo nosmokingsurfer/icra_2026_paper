@@ -4,3 +4,5 @@ data*/*
 gleb*/**
 runs/*
 data/
+lightning_logs*/*
+models/*
