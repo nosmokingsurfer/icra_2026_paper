@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 
 import os
 import sys
+sys.path.insert(0,'.')
 import pickle
 from tqdm import tqdm
 from pathlib import Path
@@ -40,25 +41,22 @@ def integrate_pred_vel(pred_vel, gt_poses, gt_pose0, dt=0.01):
     T = pred_vel.shape[0]
     poses = torch.zeros((T, 3), dtype=pred_vel.dtype, device=pred_vel.device)
 
-    x, y, yaw = gt_pose0[0], gt_pose0[1], gt_pose0[2]
-    poses[0] = torch.stack([x, y, yaw])
+    x, y = gt_pose0[0], gt_pose0[1]
+    poses[0] = torch.stack([x, y, torch.zeros((),dtype=pred_vel.dtype,device=pred_vel.device)])
 
     for t in range(1, T):
         vx, vy = pred_vel[t - 1]
-
         x = x + vx * dt
         y = y + vy * dt
-        yaw = gt_poses[t, 2]  # directly use GT yaw
 
-        poses[t] = torch.stack([x, y, yaw])
+        poses[t] = torch.stack([x, y, torch.zeros((),dtype=pred_vel.dtype,device=pred_vel.device)])
 
     return poses
 
 
-def populate_graph(pred_poses, gt_poses):
+def populate_graph(pred_poses, gt_poses, anchor_stride = None):
     graph = mrob.FGraphDiff()
 
-    # TODO check for ronin data
     W_odo = torch.eye(6) * 10.0
     W_gps = torch.eye(6) * 1.0
 
@@ -66,25 +64,34 @@ def populate_graph(pred_poses, gt_poses):
     T_nodes = []
     T = pred_poses.shape[0]
     
-    # Initialize nodes using predicted poses (world frame)
-    for i in range(T): # неподвижная система координат
-        pose_i = pred_poses[i].detach().cpu().numpy()
+    for i in range(T):
+        pose_i = pred_poses[i].detach().cpu().numpy().copy()
+        pose_i[2] = 0.0
         T_i = mrob.SE3(convert_to_se3(pose_i))
         T_nodes.append(T_i)
-        node_id = graph.add_node_pose_3d(T_i)
-        node_ids.append(node_id)
+        node_ids.append(graph.add_node_pose_3d(T_i))
 
-    # Odometry factors from predicted poses
+    # Odometry factors from predicted world-frame displacements
     for i in range(len(node_ids) - 1):
-        T_pred_i   = T_nodes[i]
-        T_pred_ip1 = T_nodes[i + 1]
-        T_odo = T_pred_i.inv() * T_pred_ip1 #mrob.SE3(pred_v, w (from IMU))
+        T_odo = T_nodes[i].inv() * T_nodes[i + 1]
         graph.add_factor_2poses_3d_diff(T_odo, node_ids[i], node_ids[i + 1], W_odo.numpy())
 
-    # GPS factors from GT poses
+    # Absolute factors from GT poses(optionally sparase anchors)
     for i in range(len(node_ids)):
-        # if i % 10 == 0 or i == len(node_ids) - 1:
-        T_gps = mrob.SE3(convert_to_se3(gt_poses[i].detach().cpu().numpy()))
+        is_anchor = (
+            anchor_stride is None
+            or i == 0
+            or i == len(node_ids) - 1
+            or (anchor_stride > 0 and i % anchor_stride == 0)
+        )
+
+        if not is_anchor:
+            continue
+
+        gt_i = gt_poses[i].detach().cpu().numpy().copy()
+        gt_i[2] = 0.0
+
+        T_gps = mrob.SE3(convert_to_se3(gt_i))
         graph.add_factor_1pose_3d_diff(T_gps, node_ids[i], W_gps.numpy())
     
     return graph
@@ -129,31 +136,58 @@ def plot_integrated_vel(poses_1, poses_2):
     plt.show()
     return
 
-def process_one_graph(vel_pred, gt_pose_seq, dt):
+def process_one_graph(vel_pred, gt_pose_seq, dt, anchor_stride=None):
     S = vel_pred.shape[0]
-    # Step 1: integrate vel_pred[b] into poses
+    # Step 1: integrate  world-frame vel_pred[b] into poses
     pred_poses = integrate_pred_vel(vel_pred, gt_pose_seq, gt_pose_seq[0], dt=dt)  # [S, 3]
-    
+
     # Step 2: build & solve graph
-    graph = populate_graph(pred_poses, gt_pose_seq)  # FGraphDiff
+    graph = populate_graph(pred_poses, gt_pose_seq, anchor_stride=anchor_stride)  # FGraphDiff
     graph.build_jacobians()
     graph.solve(mrob.FGraphDiff_LM, maxIters=100, verbose= not True)
-    dL_dz = graph.get_dx_dz() / dt  # [6S, 6S + (S-1)*S]
+    # Rebuild at the solution so get_dx_dz is the implicit-function derivative
+    # evaluated at x*, not at the last LM linearization.
+    graph.build_jacobians()
 
-    # Step 3: compute delta_x
-    gt_poses_se3 = convert_to_se3(gt_pose_seq.cpu().numpy())
+    # dL_dz = graph.get_dx_dz() / dt  # [6S, 6S + (S-1)*S]
+
+    # Step 3: compute delta_x = Log(T_gt*T_est^-1) on the planar problem.
+    # GT yaw must be zeroed here too, otherwise the SE(3) log couples the large
+    # yaw difference into the tranlational residual.
+    gt_planar = gt_pose_seq.cpu().numpy().copy()
+    gt_planar[:,2] = 0.0
+    gt_poses_se3 = convert_to_se3(gt_planar)
     delta_x = compute_delta_x(gt_poses_se3, graph.get_estimated_state())  # [S, 6]
     delta_x_flat = delta_x.reshape(-1)  # [6S]
 
-    # Step 4: compute gradient per sample and stack
-    grad = (delta_x_flat @ dL_dz)[:S*6].reshape(-1, 6)
-    grad_final = torch.from_numpy(grad[:, [3, 4]]).float()  # [S, 2]
+    # Step 4: dL/dz = (dx*/dz)^T dL/dx*. Odometry factors are added first, 
+    # so their observations occupy the first (S-1)*6 columns.
+    dL_dz = delta_x_flat @ graph.get_dx_dz()
+    n_odo = S-1
+    dz_odo = dL_dz[:n_odo*6].reshape(n_odo,6)
+
+    # World-frame velocity: z_trans_i = v_i *dt, hence dL/dv_i = dL/dz_i*dt.
+    # The last velocity has no odometry factor.
+
+    grad = np.zeros((S,2), dtype=np.float64)
+    grad[:n_odo] = dz_odo[:,3:5]*dt
+    grad_final = torch.from_numpy(grad).float()
+
 
     # Step 5: computing chi2 and rmse errors
     chi2 = graph.chi2()
     rmse = compute_rmse_and_yaw(graph, gt_poses_se3, delta_x, plot=False)
+
+    # Step6: FGO-debiased velocity target (teacher). Differentiating the solved
+    # trajectory gives a velocity that is corrected by the sparse GT anchors. 
+    # Training the model to match it improves open-loop inference.
+    est_xy = np.array(graph.get_estimated_state())[:,:2,3]
+    v_teacher = np.zeros((S,2),dtype=np.float64)
+    v_teacher[:n_odo] = (est_xy[1:] - est_xy[:-1])/dt
+    v_teacher[-1] = v_teacher[-2]
+    teacher = torch.from_numpy(v_teacher).float()
     
-    return grad_final, chi2, rmse
+    return grad_final, chi2, rmse, teacher
 
 def run_validation(epoch, output_path, model, dataset, num_traj):
     model.eval()
@@ -223,7 +257,7 @@ def run_validation(epoch, output_path, model, dataset, num_traj):
         pickle.dump(result, open(f'{output_path}idx_{i}_epoch_{epoch}_traj.pkl','wb'))
 
 
-def run_ronin_experiment(subseq_len = 3, n_epochs=300):
+def run_ronin_experiment(subseq_len = 3, n_epochs=300, anchor_stride=10, teacher_weight=0.0):
     '''
     Odometry model training pipeline on RONIN dataset
     if subseq_len == 1 - conventional window-based training mode
@@ -244,7 +278,7 @@ def run_ronin_experiment(subseq_len = 3, n_epochs=300):
 
     model = ResNet1D(_input_channel, _output_channel, BasicBlock1D, [2, 2, 2, 2],
                            base_plane=64, output_block=FCOutputModule, kernel_size=3, **_fc_config)
-    model.load_state_dict(torch.load("models/ronin_resnet/checkpoint_gsn_latest.pt",map_location='cpu')['model_state_dict'])
+    # model.load_state_dict(torch.load("models/ronin_resnet/checkpoint_gsn_latest.pt",map_location='cpu')['model_state_dict'])
     optimizer = optim.Adam(model.parameters(), lr=1e-4)
     
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode = 'min', factor=0.9, patience=5)
@@ -255,7 +289,7 @@ def run_ronin_experiment(subseq_len = 3, n_epochs=300):
     if os.path.exists(f'./out/ronin_cache/train_dataset_seq_{subseq_len}.pkl'):
         train_dataset = pickle.load(open(f'./out/ronin_cache/train_dataset_seq_{subseq_len}.pkl','rb'))
     else:
-        train_dataset = RoninDataset(take_log_num=1,step=20, window=200,subseq_len=subseq_len, mode='train',stride=10000)
+        train_dataset = RoninDataset(take_log_num=-1,step=20, window=200,subseq_len=subseq_len, mode='train',stride=1000)
         pickle.dump(train_dataset,open(f'./out/ronin_cache/train_dataset_seq_{subseq_len}.pkl','wb'))
 
     train_dataloader = DataLoader(train_dataset, batch_size=128, shuffle=True, collate_fn=train_dataset.get_collate_fn())
@@ -265,7 +299,7 @@ def run_ronin_experiment(subseq_len = 3, n_epochs=300):
     if os.path.exists(f'./out/ronin_cache/val_dataset_seq_{subseq_len}.pkl'):
         val_dataset = pickle.load(open(f'./out/ronin_cache/val_dataset_seq_{subseq_len}.pkl','rb'))
     else:
-        val_dataset = RoninDataset(take_log_num=1, step=20, window=200, subseq_len=3000,stride=10000)
+        val_dataset = RoninDataset(take_log_num=-1, step=20, window=200, subseq_len=3000,stride=10000)
         pickle.dump(val_dataset,open(f'./out/ronin_cache/val_dataset_seq_{subseq_len}.pkl','wb'))
     val_dataloader = DataLoader(val_dataset, batch_size=1, shuffle=False)
     print(len(val_dataset))
@@ -275,7 +309,7 @@ def run_ronin_experiment(subseq_len = 3, n_epochs=300):
     chi2_errors = []
     learning_rates = []
     
-    trajectories_to_save = 5
+    trajectories_to_save = 15
     results['num_val_traj'] = trajectories_to_save
 
     for epoch in range(n_epochs):
@@ -307,7 +341,7 @@ def run_ronin_experiment(subseq_len = 3, n_epochs=300):
             # running model inference for all slices at once
             vel_pred = model(gyro_acc_imu).reshape(B, S, -1)
 
-            alpha = 0.99
+            alpha = 0.1
             vel_simple = alpha*vel_seq + (1-alpha)*vel_pred
             
             optimizer.zero_grad()
@@ -315,6 +349,8 @@ def run_ronin_experiment(subseq_len = 3, n_epochs=300):
 
             if subseq_len > 1:
                 all_grads = [None for _ in range(B)]
+                all_teachers = [None for _ in range(B)]
+
 
                 total_chi2 = 0
                 total_rmse = 0
@@ -325,16 +361,21 @@ def run_ronin_experiment(subseq_len = 3, n_epochs=300):
                 #     total_rmse += rmse
 
                 with Pool(8) as p:
-                    res = [p.apply_async(process_one_graph, args=(vel_simple[b].detach(), gt_poses_seq[b].detach(), dt)) for b in range(B)]
+                    res = [p.apply_async(process_one_graph, args=(vel_simple[b].detach(), gt_poses_seq[b].detach(), dt, anchor_stride)) for b in range(B)]
 
 
                     for i, r in enumerate(res):
-                        all_grads[i], chi2, rmse = r.get()
+                        all_grads[i], chi2, rmse, teacher = r.get()
+                        all_teachers[i] = teacher
                         total_chi2 += chi2
                         total_rmse += rmse
 
                 grad_tensor = torch.stack(all_grads)  # [B, S, 2]
-                vel_simple.backward(gradient= - grad_tensor)
+
+                if teacher_weight > 0:
+                    pass
+                else:
+                    vel_simple.backward(gradient= - grad_tensor)
 
             else:
                 loss = torch.linalg.norm(vel_simple - vel_seq)
@@ -384,9 +425,9 @@ if __name__ == "__main__":
 
     # for s in range(1,5,1):
     #     run_spline_experiment(s, 50)
-    run_ronin_experiment(1, 300)
+    # run_ronin_experiment(1, 300)
     # run_ronin_experiment(20, 200)
     # run_ronin_experiment(3, 100)
     # run_ronin_experiment(4, 100)
     # run_ronin_experiment(5, 100)
-    run_ronin_experiment(15, 300)
+    run_ronin_experiment(71, 300,)

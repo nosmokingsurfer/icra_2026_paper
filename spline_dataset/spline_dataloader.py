@@ -29,7 +29,7 @@ def get_gt_se3_Poses(poses):
     return result
 
 
-def convert_to_se3(poses):
+def convert_to_se3(poses): #poses [x,y,yaw] # TODO check if scaling  by time
     poses = np.array(poses) 
     single_input = False
     if poses.ndim == 1 and poses.shape[0] == 3:

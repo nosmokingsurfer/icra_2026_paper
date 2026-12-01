@@ -8,6 +8,7 @@ import mrob
 from tqdm import tqdm
 import sys
 sys.path.insert(0,'./external/ronin/source')
+sys.path.insert(0,'.')
 from external.ronin.source.data_utils import load_cached_sequences
 from external.ronin.source.data_glob_speed import GlobSpeedSequence
 
